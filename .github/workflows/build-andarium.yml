@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Builds an unsigned Andarium .ipa on GitHub's Apple silicon macOS runners, for
+# signing and sideloading on another machine (Sideloadly, AltStore).
+# The app, the runtime framework and the iOS libraries are compiled from this
+# tree. The Android kernel bundle, the LineageOS system release and its AOT
+# artifact are the accepted prebuilts from the upstream release, checked
+# against the accepted descriptors in this tree by the project's own tools.
+
+name: Build Andarium (unsigned)
+
+on:
+  push:
+    branches: [ci/andarium-build]
+  workflow_dispatch:
+
+env:
+  UPSTREAM_RELEASE: https://github.com/imxieyi/Kernarium/releases/download/andarium-1.3
+  KERNEL_BUNDLE: android-6.18-arm64-4k-20261213-k61867r2-android-arm64
+  SYSTEM_RELEASE: lineage24-mainline6.18-4k-20261214-los24-r39
+  NETWORK_PREFIX: .build/dependencies/ios-device-arm64/network
+  GPU_PREFIX: .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64
+
+jobs:
+  preflight:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select the newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Runner resources
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          df -h "$GITHUB_WORKSPACE"
+      - name: Xcode can read the Andarium project
+        run: xcodebuild -list -project Andarium/Andarium.xcodeproj
+
+  dependencies:
+    needs: preflight
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Toolchain
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          brew install cmake ninja meson pkg-config autoconf automake gettext \
+            libtool gperf groff rsync
+          pip install mako pyyaml packaging
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          xcodebuild -downloadComponent MetalToolchain
+      - name: Free disk space
+        run: |
+          sudo rm -rf /Users/runner/Library/Android /usr/local/share/dotnet || true
+          df -h "$GITHUB_WORKSPACE"
+      - name: Prepare and build the iOS network libraries
+        run: |
+          dependencies/prepare.sh --product ios-network
+          dependencies/build-ios-network.sh --platform ios --prefix "$NETWORK_PREFIX"
+      - name: Prepare and build the iOS GPU libraries (Mesa, KosmicKrisp)
+        run: |
+          dependencies/prepare.sh --product apple-gpu-vulkan-experiment
+          dependencies/build-apple-gpu.sh --platform ios
+          df -h "$GITHUB_WORKSPACE"
+      - name: Pack the prefixes
+        run: tar -czf ios-dependencies.tar.gz .build/dependencies
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-dependencies
+          path: ios-dependencies.tar.gz
+          retention-days: 7
+
+  app:
+    needs: dependencies
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Toolchain
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          brew install cmake ninja pkg-config
+          sudo rm -rf /Users/runner/Library/Android /usr/local/share/dotnet || true
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-dependencies
+      - name: Unpack the prefixes
+        run: tar -xzf ios-dependencies.tar.gz && rm ios-dependencies.tar.gz
+      - name: Fetch the accepted prebuilts
+        run: |
+          mkdir -p prebuilt .build/kernel/artifacts
+          for f in "$KERNEL_BUNDLE.tar.gz" "$SYSTEM_RELEASE.tar.gz" "$SYSTEM_RELEASE-aot.tar.gz"; do
+            curl -fL --retry 3 --proto '=https' -o "prebuilt/$f" "$UPSTREAM_RELEASE/$f"
+          done
+          shasum -a 256 prebuilt/*
+          tar -xzf "prebuilt/$KERNEL_BUNDLE.tar.gz" -C .build/kernel/artifacts
+          mkdir -p prebuilt/system prebuilt/aot
+          tar -xzf "prebuilt/$SYSTEM_RELEASE.tar.gz" -C prebuilt/system
+          tar -xzf "prebuilt/$SYSTEM_RELEASE-aot.tar.gz" -C prebuilt/aot
+          rm prebuilt/*.tar.gz
+          ls prebuilt/system prebuilt/aot .build/kernel/artifacts
+      - name: Install the system release (checked against the accepted descriptor)
+        run: |
+          python3 android/lineage-24/tools/install-release.py \
+            --source "prebuilt/system/$SYSTEM_RELEASE" \
+            --aot-artifact "prebuilt/aot/$(ls prebuilt/aot | head -1)"
+          rm -rf prebuilt
+      - name: Build the Android runtime
+        run: |
+          cmake --preset kernarium-ios-device-android
+          cmake --build --preset kernarium-ios-device-android
+      - name: Package frameworks and stage the system image
+        run: |
+          Kernarium/scripts/package-ios-frameworks.sh --runtimes android
+          python3 Andarium/scripts/stage-system-image.py
+          df -h "$GITHUB_WORKSPACE"
+      - name: Build Andarium (unsigned)
+        run: |
+          xcodebuild -project Andarium/Andarium.xcodeproj -scheme Andarium \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath .build/andarium-dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Make the .ipa
+        run: |
+          APP=$(find .build/andarium-dd/Build/Products -maxdepth 2 -name 'Andarium.app' -type d | head -1)
+          mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          (cd ipa && zip -qry ../Andarium-unsigned.ipa Payload)
+          ls -lh Andarium-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Andarium-unsigned-ipa
+          path: Andarium-unsigned.ipa
+          retention-days: 14
