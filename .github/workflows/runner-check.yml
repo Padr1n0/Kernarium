@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Runner check
+on:
+  push:
+    branches: [ci/andarium-build]
+    paths: [.github/workflows/runner-check.yml]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: uname -a
