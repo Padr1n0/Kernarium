@@ -42,6 +42,8 @@ jobs:
         run: xcodebuild -list -project Andarium/Andarium.xcodeproj
 
   dependencies:
+    # Off while the app stage reuses the prefixes from DEPS_RUN_ID below.
+    if: false
     needs: preflight
     runs-on: xcode-27
     timeout-minutes: 360
@@ -81,7 +83,10 @@ jobs:
           retention-days: 7
 
   app:
-    needs: dependencies
+    needs: preflight
+    permissions:
+      actions: read
+      contents: read
     runs-on: xcode-27
     timeout-minutes: 300
     steps:
@@ -97,6 +102,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ios-dependencies
+          # The run whose dependencies job built these prefixes.
+          run-id: 50205967556
+          github-token: ${{ github.token }}
       - name: Unpack the prefixes
         run: tar -xzf ios-dependencies.tar.gz && rm ios-dependencies.tar.gz
       - name: Fetch the accepted prebuilts
@@ -115,8 +123,8 @@ jobs:
       - name: Install the system release (checked against the accepted descriptor)
         run: |
           python3 android/lineage-24/tools/install-release.py \
-            --source "prebuilt/system/$SYSTEM_RELEASE" \
-            --aot-artifact "prebuilt/aot/$(ls prebuilt/aot | head -1)"
+            --source "$PWD/prebuilt/system/$SYSTEM_RELEASE" \
+            --aot-artifact "$PWD/prebuilt/aot/$(ls prebuilt/aot | head -1)"
           rm -rf prebuilt
       - name: Build the Android runtime
         run: |
