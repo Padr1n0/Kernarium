@@ -12,6 +12,9 @@ name: Build Andarium (unsigned)
 on:
   push:
     branches: [ci/andarium-build]
+    paths-ignore:
+      - .github/workflows/publish-andarium.yml
+      - .github/workflows/runner-check.yml
   workflow_dispatch:
 
 env:
